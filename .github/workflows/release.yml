@@ -140,8 +140,12 @@ jobs:
             # Every signer's digest is read: the APK must carry the permanent key, and nothing else.
             digests="$(sed -n 's/^.*certificate SHA-256 digest: *//p' <<<"$certs" | tr -d ':[:space:]' | tr 'A-F' 'a-f' | sort -u)"
             actual="$(tr '\n' ' ' <<<"$digests" | sed 's/ *$//')"
-            if [ -z "$actual" ] || [ "$digests" != "$CAPCRAFT_SIGNING_SHA256" ]; then
-              echo "::error::$apk is signed with '${actual:-no certificate found in apksigner's output}', not the release key $CAPCRAFT_SIGNING_SHA256"
+            if [ -z "$actual" ]; then
+              echo "::error::no certificate SHA-256 digest found in the apksigner output above for $apk"
+              exit 1
+            fi
+            if [ "$digests" != "$CAPCRAFT_SIGNING_SHA256" ]; then
+              echo "::error::$apk is signed with $actual, not the release key $CAPCRAFT_SIGNING_SHA256"
               exit 1
             fi
             {
