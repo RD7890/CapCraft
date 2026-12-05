@@ -1,3 +1,4 @@
+import java.util.Properties
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
 
@@ -50,7 +51,7 @@ val appVersionCode: Int = run {
 // (CAPCRAFT_KEYSTORE, CAPCRAFT_KEYSTORE_PASSWORD, CAPCRAFT_KEY_ALIAS, CAPCRAFT_KEY_PASSWORD) names
 // another one instead, where a build is given one. With -Pcapcraft.unsigned=true (F-Droid's build)
 // it is not signed at all, and with no key to be found it is signed with the debug key.
-val signingProps = java.util.Properties().apply {
+val signingProps = Properties().apply {
     val file = rootDir.resolve("../../../../signing/signing.properties").canonicalFile
     if (file.isFile) file.inputStream().use { load(it) }
 }
