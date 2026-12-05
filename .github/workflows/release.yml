@@ -128,6 +128,12 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/capcraft-android-$VERSION.apk"
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-apk
+          path: dist/*
+          if-no-files-found: error
+
       - name: APK
         run: |
           apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
@@ -153,12 +159,6 @@ jobs:
               echo "      certificate SHA-256: $actual"
             } >>"$GITHUB_STEP_SUMMARY"
           done
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-apk
-          path: dist/*
-          if-no-files-found: error
 
   release:
     name: GitHub Release
