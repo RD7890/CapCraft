@@ -1,0 +1,138 @@
+# Checks: does it parse, does it compile. Every push and pull request runs three stages, cheapest
+# first, each waiting for the one before so the first thing wrong is the first thing shown:
+#
+#   1. Syntax    - rustfmt reads every Rust file of the workspace: a missing brace or a stray
+#                  character stops here, in a minute or so, with no native libraries. Formatting
+#                  differences are warned about, not failed.
+#   2. Rust      - the engine and the phone bindings are type-checked for the phone (cargo check, the
+#                  Android target), so a wrong type or a missing import stops here, before the slow
+#                  build. Clippy's findings are listed too, without failing the run.
+#   3. Kotlin    - the app is compiled against the bindings the engine generates (Gradle's
+#                  compileReleaseKotlin), so a Kotlin error stops here. It builds the engine's library
+#                  once to make the bindings, which is why it comes last.
+#
+# Nothing is signed, uploaded or released. To make the APK, see release.yml.
+name: Check
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  # a newer push makes an older run's answer worthless
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # ggml (whisper.cpp) compiles to the portable baseline for the architecture, as in release.yml
+  GGML_NATIVE: "OFF"
+  NDK_VERSION: 29.0.14206865
+  RUSTFLAGS: -C link-arg=-Wl,-z,max-page-size=16384
+
+jobs:
+  syntax:
+    name: 1 · Syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        working-directory: src
+        run: rustup toolchain install
+
+      # rustfmt parses every file of the workspace, so a syntax error is reported by it as an
+      # error and stops the run here. A formatting difference is only a warning: the diff is in
+      # the log, and `cargo fmt --all` in src/ applies it.
+      - name: Syntax (rustfmt)
+        working-directory: src
+        run: |
+          status=0
+          output="$(cargo fmt --all -- --check 2>&1)" || status=$?
+          plain="$(printf '%s\n' "$output" | sed 's/\x1b\[[0-9;]*m//g')"
+          printf '%s\n' "$plain"
+          [ "$status" -eq 0 ] && exit 0
+          if printf '%s\n' "$plain" | grep -q '^error'; then
+            echo "::error::A Rust file does not parse: the first error is above"
+            exit 1
+          fi
+          files="$(printf '%s\n' "$plain" | sed -n 's/^Diff in \(.*\):[0-9]*:$/\1/p' | sort -u | wc -l)"
+          echo "::warning::$files file(s) are not formatted as rustfmt would (cargo fmt --all)"
+
+      # signing/ is the one key every release is signed with: its certificate must be the one
+      # signing.properties pins, or the release workflow would refuse every APK it builds
+      - name: Release key matches its pinned certificate
+        run: |
+          props=signing/signing.properties
+          get() { sed -n "s/^$1=//p" "$props"; }
+          actual="$(keytool -list -v -keystore "signing/$(get storeFile)" -storepass "$(get storePassword)" -alias "$(get keyAlias)" | sed -n 's/^[[:space:]]*SHA256: //p' | head -n 1 | tr -d ':' | tr 'A-F' 'a-f')"
+          pinned="$(get sha256 | tr -d ':' | tr 'A-F' 'a-f')"
+          echo "key certificate $actual"
+          [ -n "$actual" ] && [ "$actual" = "$pinned" ] || { echo "::error::signing/ pins $pinned but the key's certificate is $actual"; exit 1; }
+
+      - name: Version agrees with its code
+        run: |
+          props=src/crates/capcraft-android/android/gradle.properties
+          version="$(sed -n 's/^capcraft\.version=//p' $props)"
+          code="$(sed -n 's/^capcraft\.versionCode=//p' $props)"
+          expected="$(printf '%s' "$version" | sed -E 's/^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z-]+(\.([0-9]+))?)?$/\1 \2 \3 \4 \6/' | awk '{ pre = ($4 == "") ? 99 : ($5 == "" ? 1 : $5); print (($1 * 100 + $2) * 100 + $3) * 100 + pre }')"
+          echo "capcraft.version=$version, capcraft.versionCode=$code, expected code $expected"
+          [ "$code" = "$expected" ] || { echo "::error::capcraft.versionCode=$code does not follow capcraft.version=$version (expected $expected)"; exit 1; }
+
+  rust:
+    name: 2 · Rust compiles for the phone
+    needs: syntax
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/android-env
+        with:
+          cache-key: check-android-rust
+
+      # Type-checks the engine and the bindings, and the tests' code, without linking
+      - name: cargo check
+        run: |
+          cd src
+          eval "$(scripts/mobile-env.sh aarch64-linux-android)"
+          cargo check -p capcraft-android --lib --tests --target aarch64-linux-android
+
+      # Advice, not a gate: the findings are listed in the log and in the run's summary
+      - name: cargo clippy
+        continue-on-error: true
+        run: |
+          cd src
+          eval "$(scripts/mobile-env.sh aarch64-linux-android)"
+          {
+            echo '### clippy'
+            echo '```'
+            cargo clippy -p capcraft-android --lib --target aarch64-linux-android --message-format short 2>&1 | grep -E '^(.*: )?(warning|error)' | sort -u | head -100
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  kotlin:
+    name: 3 · Kotlin compiles
+    needs: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/android-env
+        with:
+          cache-key: check-android-kotlin
+
+      # Gradle builds the engine's library, generates the Kotlin bindings from it and compiles the
+      # app against them: what the APK build does, up to the point of packaging.
+      - name: compileReleaseKotlin
+        run: |
+          cd src
+          eval "$(scripts/mobile-env.sh aarch64-linux-android)"
+          cd crates/capcraft-android/android
+          ./gradlew compileReleaseKotlin "-Pcapcraft.abis=arm64-v8a" --no-daemon --stacktrace

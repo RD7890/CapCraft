@@ -1,0 +1,64 @@
+# The build environment for the phone's native library, shared by the checks (check.yml). The same
+# steps as release.yml's, and the same cache keys, so a cache either workflow saved serves both:
+# Java, the system libraries, the pinned Rust with the phone's standard library, cargo-ndk and the
+# NDK, FFmpeg (built once, then cached) and the sherpa-onnx runtime.
+name: Android build environment
+description: Java, Rust, the NDK, FFmpeg and sherpa-onnx for building capcraft-android
+
+inputs:
+  cache-key:
+    description: The Rust build cache's key
+    default: check-android
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: '21'
+
+    - name: System libraries
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+
+    # the Rust release src/rust-toolchain.toml names, with the phone's standard library
+    - name: Install Rust
+      shell: bash
+      working-directory: src
+      run: |
+        rustup toolchain install
+        rustup target add aarch64-linux-android
+
+    - name: Install cargo-ndk and the Android NDK
+      shell: bash
+      run: |
+        cargo install cargo-ndk --version 4.1.2 --locked
+        yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >>"$GITHUB_ENV"
+
+    - name: FFmpeg for Android (cached)
+      id: ffmpeg
+      uses: actions/cache/restore@v5
+      with:
+        path: src/vendor/ffmpeg/aarch64-linux-android
+        key: ffmpeg-aarch64-linux-android-${{ env.NDK_VERSION }}-${{ hashFiles('src/scripts/ffmpeg-mobile.sh') }}
+    - name: FFmpeg for Android
+      if: steps.ffmpeg.outputs.cache-hit != 'true'
+      shell: bash
+      run: src/scripts/ffmpeg-mobile.sh aarch64-linux-android
+    - name: FFmpeg for Android (save)
+      if: steps.ffmpeg.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: src/vendor/ffmpeg/aarch64-linux-android
+        key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+    - name: sherpa-onnx for Android
+      shell: bash
+      run: src/scripts/sherpa-mobile.sh aarch64-linux-android
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: src
+        key: ${{ inputs.cache-key }}
