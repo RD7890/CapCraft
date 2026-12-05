@@ -133,11 +133,15 @@ jobs:
           apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
           echo >>"$GITHUB_STEP_SUMMARY"
           for apk in dist/*.apk; do
-            certs="$("$apksigner" verify --print-certs "$apk")"
-            actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$certs" | head -n 1)"
-            # signed with the permanent key, and with nothing else: not the debug key, not a stranger's
-            if [ "$actual" != "$CAPCRAFT_SIGNING_SHA256" ]; then
-              echo "::error::$apk is signed with $actual, not the release key $CAPCRAFT_SIGNING_SHA256"
+            certs="$("$apksigner" verify --print-certs "$apk" 2>&1)"
+            echo "$certs"
+            # apksigner names its signers "Signer #1" for v1/v2 signatures but "Signer (minSdkVersion=29,
+            # maxSdkVersion=...)" for v3 ones (this app's minSdk is 29), so match on the digest line alone.
+            # Every signer's digest is read: the APK must carry the permanent key, and nothing else.
+            digests="$(sed -n 's/^.*certificate SHA-256 digest: *//p' <<<"$certs" | tr -d ':[:space:]' | tr 'A-F' 'a-f' | sort -u)"
+            actual="$(tr '\n' ' ' <<<"$digests" | sed 's/ *$//')"
+            if [ -z "$actual" ] || [ "$digests" != "$CAPCRAFT_SIGNING_SHA256" ]; then
+              echo "::error::$apk is signed with '${actual:-no certificate found in apksigner's output}', not the release key $CAPCRAFT_SIGNING_SHA256"
               exit 1
             fi
             {
