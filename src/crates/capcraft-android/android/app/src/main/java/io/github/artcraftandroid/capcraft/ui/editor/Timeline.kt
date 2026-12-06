@@ -319,7 +319,6 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
     /** A clip picked up by a long press. */
     var drag by remember { mutableStateOf<Drag?>(null) }
     val haptics = LocalHapticFeedback.current
-    val thumbsVersion = Thumbs.version.intValue
 
     val mainPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { uris ->
         if (uris.isNotEmpty()) vm.addToMain(uris)
@@ -352,6 +351,10 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
     // each row's clips with the selected one last, so its handles lie over its neighbours: worked out when the rows or the selection change, not on every frame the playhead moves
     val selectedId = vm.selected
     val drawOrder = remember(rows, selectedId) { rows.map { row -> row.clips.sortedBy { it.id == selectedId } } }
+    // where each sound clip's beats fall: worked out when the timeline changes, not on every frame (a song has hundreds)
+    val beatMarks = remember(timeline, rows) {
+        rows.flatMap { it.clips }.filter { it.kind == "audio" }.associate { it.id to vm.beatTimes(it) }
+    }
 
     Box(modifier) {
         Canvas(
@@ -553,7 +556,8 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                     }
                 },
         ) {
-            @Suppress("UNUSED_EXPRESSION") thumbsVersion
+            // read here, in the draw, so a picture arriving redraws the timeline without recomposing it
+            @Suppress("UNUSED_EXPRESSION") Thumbs.version.intValue
             val pxPerUs = Track.DP_PER_SECOND * dp * zoom / 1_000_000f
             val layout = Layout(size.width, size.height, dp, vm.playhead, pxPerUs, vScroll.coerceAtMost(Float.MAX_VALUE), rows, openKinds(vm))
             drawRect(Palette.Timeline)
@@ -590,7 +594,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                             drawRect(foldColour(row.kind), Offset(r.left, r.top), Size(r.width, layout.foldH))
                             return@forEach
                         }
-                        drawClip(vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon)
+                        drawClip(vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon, beatMarks)
                     }
                 }
                 // the clip being dragged, over the others
@@ -599,7 +603,7 @@ fun Timeline(vm: EditorViewModel, modifier: Modifier) {
                     val clip = row.clips.firstOrNull { it.id == d.clipId } ?: return@let
                     val r = layout.clipRect(d.row, clip).translate(d.shownDx, if (d.row == 0) 0f else d.dy)
                     drawRoundRect(Color(0x55000000), r.topLeft + Offset(0f, 4 * dp), r.size, CornerRadius(4 * dp))
-                    drawClip(vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon)
+                    drawClip(vm, row.kind, clip, r, layout, measurer, textIcon, effectIcon, filterIcon, musicIcon, beatMarks)
                     if (d.row == 0) {
                         // where it will land among the main track's clips
                         val x = mainDropX(layout, row, clip, r.center.x)
@@ -819,7 +823,10 @@ private fun DrawScope.drawRuler(layout: Layout, measurer: androidx.compose.ui.te
 
 private fun mmss(us: Long): String {
     val s = us / 1_000_000
-    return "%02d:%02d".format(s / 60, s % 60)
+    val m = s / 60
+    val sec = s % 60
+    // by hand: the ruler asks for these every frame, and String.format is slow for it
+    return (if (m < 10) "0" else "") + m + ":" + (if (sec < 10) "0" else "") + sec
 }
 
 private fun DrawScope.drawLeadingTiles(
@@ -920,6 +927,7 @@ private fun DrawScope.drawClip(
     effectIcon: androidx.compose.ui.graphics.vector.VectorPainter,
     filterIcon: androidx.compose.ui.graphics.vector.VectorPainter,
     musicIcon: androidx.compose.ui.graphics.vector.VectorPainter,
+    beatMarks: Map<String, List<Long>>,
 ) {
     val dp = layout.dp
     val selected = vm.selected == clip.id
@@ -957,7 +965,7 @@ private fun DrawScope.drawClip(
                 }
             }
             // beat marks along the bottom
-            vm.beatTimes(clip).forEach { t -> drawCircle(Palette.Beat, 2.5f * dp, Offset(layout.x(t), inner.bottom - 5 * dp)) }
+            beatMarks[clip.id].orEmpty().forEach { t -> drawCircle(Palette.Beat, 2.5f * dp, Offset(layout.x(t), inner.bottom - 5 * dp)) }
         }
         "text", "shape" -> {
             drawRoundRect(if (clip.id in vm.captions) Palette.CaptionClip else Palette.TextClip, inner.topLeft, inner.size, CornerRadius(radius))
@@ -1072,9 +1080,11 @@ private fun DrawScope.drawFrames(clip: ClipView, r: Rect, layout: Layout) {
     if (r.width <= 0f) return
     if (clip.kind == "image") {
         val pic = Thumbs.still(clip.path, 0, (tile * 1.2f).roundToInt()) ?: return
+        // from the first tile that is on screen to the last: a long picture zoomed in has thousands of tiles, nearly all off screen
         var x = r.left
-        while (x < r.right) {
-            if (x + tile > 0 && x < layout.width) drawCropped(pic, Rect(x, r.top, x + tile, r.bottom))
+        if (x < -tile) x += floor((-tile - x) / tile) * tile
+        while (x < r.right && x <= layout.width) {
+            if (x + tile > 0) drawCropped(pic, Rect(x, r.top, x + tile, r.bottom))
             x += tile
         }
         return
@@ -1093,7 +1103,10 @@ private fun DrawScope.drawFrames(clip: ClipView, r: Rect, layout: Layout) {
     val strip = Thumbs.strip(clip.path, from, to, count, (tile * 0.8f).roundToInt().coerceAtLeast(16)) ?: return
     val frameW = strip.width.toFloat() / count
     val img = strip.asImageBitmap()
-    for (i in 0 until needed) {
+    // only the tiles on screen: a long clip zoomed in has thousands, and this runs every frame the timeline moves
+    val firstTile = max(0, floor(-r.left / tile).toInt() - 1)
+    val lastTile = min(needed - 1, floor((layout.width - r.left) / tile).toInt())
+    for (i in firstTile..lastTile) {
         val x = r.left + i * tile
         if (x + tile < 0 || x > layout.width) continue
         val src = min(count - 1, (i.toLong() * count / needed).toInt())
@@ -1119,7 +1132,10 @@ private fun DrawScope.drawWave(vm: EditorViewModel, clip: ClipView, r: Rect, lay
     val wave = Thumbs.wave(clip.path, vm.path, from, to, quant) ?: return
     val w = r.width / wave.size
     val mid = r.top + r.height / 2
-    for (i in wave.indices) {
+    // only the bars on screen
+    val firstBar = max(0, floor(-r.left / w).toInt() - 1)
+    val lastBar = min(wave.size - 1, floor((layout.width - r.left) / w).toInt())
+    for (i in firstBar..lastBar) {
         val x = r.left + i * w
         if (x < -w || x > layout.width) continue
         val h = (wave[i] * (r.height - 6 * dp) * (clip.volume.toFloat().coerceIn(0f, 2f) / 2f + 0.5f)).coerceAtLeast(1 * dp)

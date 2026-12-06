@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -151,11 +152,13 @@ fun Dock(vm: EditorViewModel) {
         level is DockLevel.Group -> "group:${level.id}"
         else -> "root"
     }
+    // whether the playhead is inside the selected clip: changes only as the playhead crosses into or out of it, so the dock is not redrawn on every frame it moves
+    val insideSelected by remember(selected) { derivedStateOf { selected != null && playheadInside(vm, selected) } }
     val sub = vm.clipLevel
     val tools = when {
         choosing -> multiTools(vm)
         selected != null && row != null && sub != null -> clipSubTools(vm, selected, sub)
-        selected != null && row != null -> clipTools(vm, selected, row, pickers)
+        selected != null && row != null -> clipTools(vm, selected, row, pickers, insideSelected)
         level is DockLevel.Group -> groupTools(vm, level.id, pickers)
         else -> rootTools(vm)
     }
@@ -355,11 +358,20 @@ private fun clipSubTools(vm: EditorViewModel, clip: ClipView, level: String): Li
     else -> emptyList()
 }
 
-private fun clipTools(vm: EditorViewModel, clip: ClipView, row: RowKind, pickers: Pickers): List<Tool> {
-    val inside = vm.playhead > clip.startUs + 30_000 && vm.playhead < clip.startUs + clip.durationUs - 30_000
+/** Whether the playhead is far enough inside [clip], 30 ms from either end, to split it or freeze a frame of it. */
+private fun playheadInside(vm: EditorViewModel, clip: ClipView): Boolean =
+    vm.playhead > clip.startUs + 30_000 && vm.playhead < clip.startUs + clip.durationUs - 30_000
+
+/**
+ * [inside] is [playheadInside] as the caller worked it out: a caller that draws every frame the playhead moves would
+ * redraw the whole dock with it, so the dock passes a value that changes only when the playhead crosses into or out of the clip.
+ */
+private fun clipTools(vm: EditorViewModel, clip: ClipView, row: RowKind, pickers: Pickers, inside: Boolean): List<Tool> {
     // always offered, as the reference does; at a clip's very edge there is nothing to cut
     val split = Tool("split", "Split", LucideIcons.SquareSplitHorizontal) {
-        if (inside) vm.edit { split(listOf(clip.id), vm.playhead) } else vm.message = "Move the playhead inside the clip to split it"
+        // read when the tool is used, not when the dock is drawn
+        val at = vm.playhead
+        if (playheadInside(vm, clip)) vm.edit { split(listOf(clip.id), at) } else vm.message = "Move the playhead inside the clip to split it"
     }
     val delete = Tool("delete", "Delete", LucideIcons.Trash) {
         vm.edit { delete(listOf(clip.id)) }
@@ -589,7 +601,7 @@ fun ToolSearch(vm: EditorViewModel, onClose: () -> Unit) {
     val selected = vm.selectedClip
     val row = vm.selectedRow
     val all = buildList {
-        if (selected != null && row != null) addAll(clipTools(vm, selected, row, pickers))
+        if (selected != null && row != null) addAll(clipTools(vm, selected, row, pickers, playheadInside(vm, selected)))
         addAll(rootTools(vm))
         for (group in listOf("audio", "text", "effects", "overlay", "captions", "filters", "background")) addAll(groupTools(vm, group, pickers))
     }.filter { !it.divider && it.enabled }.distinctBy { it.label }

@@ -3,9 +3,10 @@
 # draft GitHub release named after the tag, with an empty "What's Changed" section. Fill that in on GitHub and publish the draft: it
 # becomes the latest release (betas too: while the app is in beta, every release is one).
 #
-# A manual run (Actions › Release › Run workflow) is a dry run: it builds the APK at the version in
-# gradle.properties, signed with the same key, and keeps it as the run's artifact, and releases
-# nothing. Every APK either run makes is checked to carry exactly the certificate signing/ pins.
+# A manual run (Actions › Release › Run workflow) does the same for the version in gradle.properties:
+# it builds the APK, signed with the same key, and drafts a release named v<that version> from the
+# commit it ran on (the tag is created when you publish the draft). The APK is also kept as the run's
+# artifact. Every APK either run makes is checked to carry exactly the certificate signing/ pins.
 #
 # The engine needs two native libraries a phone build cannot fetch from crates.io: FFmpeg, built
 # from source by src/scripts/ffmpeg-mobile.sh (cached, keyed by the script and the NDK), and the
@@ -39,6 +40,8 @@ jobs:
     name: APK
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v7
 
@@ -163,20 +166,30 @@ jobs:
   release:
     name: GitHub Release
     needs: apk
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.apk.outputs.version }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: release-apk
           path: dist
 
+      # a pushed tag releases that tag; a manual run releases v<capcraft.version> from the commit it ran on
+      # (the tag itself is created when the draft is published). Either way it is a draft, never published.
       - name: Draft the release
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
-          echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          tag="v$VERSION"
+          # a run repeated for the same version replaces its own unpublished draft instead of piling up
+          gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id" |
+            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release create "$tag" --draft --verify-tag --title "$tag" --notes "## What's Changed" -- dist/*
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$tag" --notes "## What's Changed" -- dist/*
+          fi
+          echo "Draft **$tag** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"

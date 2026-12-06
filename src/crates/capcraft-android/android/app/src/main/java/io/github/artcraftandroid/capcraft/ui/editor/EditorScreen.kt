@@ -33,6 +33,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -480,8 +481,9 @@ private fun PlayBar(vm: EditorViewModel) {
                 }
             }
             if (sel != null && sel.kind != "layer") {
-                val onKey = sel.keysUs.any { kotlin.math.abs(sel.startUs + it - vm.playhead) <= 34_000 }
-                val inside = vm.playhead >= sel.startUs && vm.playhead <= sel.startUs + sel.durationUs
+                // worked out as the playhead moves but read as a flag, so this bar is redrawn when the flag changes, not on every frame
+                val onKey by remember(sel) { derivedStateOf { sel.keysUs.any { kotlin.math.abs(sel.startUs + it - vm.playhead) <= 34_000 } } }
+                val inside by remember(sel) { derivedStateOf { vm.playhead >= sel.startUs && vm.playhead <= sel.startUs + sel.durationUs } }
                 Box(
                     Modifier.size(36.dp).clickable(enabled = inside) { vm.stop(); vm.edit { toggleKeyframe(sel.id, vm.playhead) } },
                     contentAlignment = Alignment.Center,
